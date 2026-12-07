@@ -12,7 +12,7 @@ CREATE EXTENSION IF NOT EXISTS vector;
 --   - BAAI/bge-small-en-v1.5: 384
 --   - BAAI/bge-base-en-v1.5: 768
 --   - BAAI/bge-large-en-v1.5: 1024
-CREATE TABLE IF NOT EXISTS ticker_news_chunk_embeddings (
+CREATE TABLE IF NOT EXISTS beauty_ticker_news_chunk_embeddings (
     id TEXT PRIMARY KEY,
     article_id TEXT NOT NULL,
     ticker TEXT NOT NULL,
@@ -35,5 +35,5 @@ SELECT
     data_type,
     udt_name
 FROM information_schema.columns
-WHERE table_name = 'ticker_news_chunk_embeddings'
+WHERE table_name = 'beauty_ticker_news_chunk_embeddings'
 ORDER BY ordinal_position;

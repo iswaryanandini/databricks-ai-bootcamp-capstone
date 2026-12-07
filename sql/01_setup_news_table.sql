@@ -2,7 +2,7 @@
 -- Run this manually in your Lakebase Postgres database before running the notebook
 
 -- Create the news documents table
-CREATE TABLE IF NOT EXISTS ticker_news_documents (
+CREATE TABLE IF NOT EXISTS beauty_ticker_news_documents (
     id TEXT PRIMARY KEY,
     ticker TEXT NOT NULL,
     title TEXT NOT NULL,
@@ -28,5 +28,5 @@ SELECT
     column_name,
     data_type
 FROM information_schema.columns
-WHERE table_name = 'ticker_news_documents'
+WHERE table_name = 'beauty_ticker_news_documents'
 ORDER BY ordinal_position;

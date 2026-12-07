@@ -53,16 +53,17 @@ dbutils.library.restartPython()
 
 # COMMAND ----------
 
-dbutils.widgets.text("watchlist_table_name", "watchlist", "Source table (watchlist symbols)")
-dbutils.widgets.text("news_table_name", "ticker_news_documents", "Destination table (raw news)")
-dbutils.widgets.text("embeddings_table_name", "ticker_news_embeddings", "Destination table (vectors)")
-dbutils.widgets.text("chunk_embeddings_table_name", "ticker_news_chunk_embeddings", "Destination table (chunk vectors)")
+# DBTITLE 1,Config widgets
+dbutils.widgets.text("watchlist_table_name", "beautywatchlist", "Source table (connection smoke test)")
+dbutils.widgets.text("news_table_name", "beauty_ticker_news_documents", "Destination table (raw news)")
+dbutils.widgets.text("embeddings_table_name", "beauty_ticker_news_embeddings", "Destination table (vectors)")
+dbutils.widgets.text("chunk_embeddings_table_name", "beauty_ticker_news_chunk_embeddings", "Destination table (chunk vectors)")
 dbutils.widgets.text("embedding_model", "sentence-transformers/all-MiniLM-L6-v2", "Embedding model")
-dbutils.widgets.text("massive_secret_scope", "massive", "Massive API secret scope")
-dbutils.widgets.text("massive_secret_key", "api-key", "Massive API secret key")
-dbutils.widgets.text("massive_api_base_url", "https://api.massive.com", "Massive API base URL")
-dbutils.widgets.text("news_fetch_limit", "50", "Max articles to fetch per ticker")
-dbutils.widgets.text("max_requests_per_minute", "5", "Massive API rate limit (free tier is strict)")
+dbutils.widgets.text("gnews_query", "beauty products", "GNews search queries (comma-separated)")
+dbutils.widgets.text("gnews_secret_scope", "gnews", "GNews API secret scope")
+dbutils.widgets.text("gnews_secret_key", "api-key", "GNews API secret key")
+dbutils.widgets.text("gnews_max_per_request", "10", "Max articles per GNews request (free tier caps at 10)")
+dbutils.widgets.text("max_requests_per_minute", "5", "GNews request pacing (free tier ~100/day)")
 dbutils.widgets.text("chunk_size", "800", "Article content chunk size (chars)")
 dbutils.widgets.text("chunk_overlap", "100", "Article content chunk overlap (chars)")
 
@@ -71,10 +72,11 @@ NEWS_TABLE_NAME = dbutils.widgets.get("news_table_name")
 EMBEDDINGS_TABLE_NAME = dbutils.widgets.get("embeddings_table_name")
 CHUNK_EMBEDDINGS_TABLE_NAME = dbutils.widgets.get("chunk_embeddings_table_name")
 EMBEDDING_MODEL_NAME = dbutils.widgets.get("embedding_model")
-MASSIVE_SECRET_SCOPE = dbutils.widgets.get("massive_secret_scope")
-MASSIVE_SECRET_KEY = dbutils.widgets.get("massive_secret_key")
-MASSIVE_API_BASE_URL = dbutils.widgets.get("massive_api_base_url")
-NEWS_FETCH_LIMIT = int(dbutils.widgets.get("news_fetch_limit"))
+GNEWS_QUERY = dbutils.widgets.get("gnews_query")
+GNEWS_SECRET_SCOPE = dbutils.widgets.get("gnews_secret_scope")
+GNEWS_SECRET_KEY = dbutils.widgets.get("gnews_secret_key")
+# GNews free tier returns at most 10 articles per request.
+GNEWS_MAX_PER_REQUEST = min(int(dbutils.widgets.get("gnews_max_per_request")), 10)
 MAX_REQUESTS_PER_MINUTE = int(dbutils.widgets.get("max_requests_per_minute"))
 CHUNK_SIZE = int(dbutils.widgets.get("chunk_size"))
 CHUNK_OVERLAP = int(dbutils.widgets.get("chunk_overlap"))
@@ -196,154 +198,155 @@ print(f"  Using raw credentials from secret (no OAuth)")
 
 # COMMAND ----------
 
+# DBTITLE 1,Database Setup Instructions
 # MAGIC %md
 # MAGIC ## Database Setup Instructions
 # MAGIC
 # MAGIC Before running this notebook, you must manually create the required tables
 # MAGIC in your Lakebase Postgres database:
 # MAGIC
-# MAGIC 1. Run `sql/01_setup_news_table.sql` to create `ticker_news_documents`
-# MAGIC 2. Run `sql/02_setup_embeddings_table.sql` to create `ticker_news_embeddings`
+# MAGIC 1. Run `sql/01_setup_news_table.sql` to create `beauty_ticker_news_documents`
+# MAGIC 2. Run `sql/02_setup_embeddings_table.sql` to create `beauty_ticker_news_embeddings`
 # MAGIC    - Replace `{{EMBEDDING_DIM}}` with your model's dimension (e.g., 384)
-# MAGIC 3. Run `sql/03_setup_chunk_embeddings_table.sql` to create `ticker_news_chunk_embeddings`
+# MAGIC 3. Run `sql/03_setup_chunk_embeddings_table.sql` to create `beauty_ticker_news_chunk_embeddings`
 # MAGIC    - Replace `{{EMBEDDING_DIM}}` with your model's dimension (e.g., 384)
 # MAGIC
 # MAGIC This notebook uses psycopg2 with OAuth token authentication for all database operations.
 
 # COMMAND ----------
 
+# DBTITLE 1,Fetch news from GNews (intro)
 # MAGIC %md
-# MAGIC ## Fetch news from Massive for watchlisted tickers
+# MAGIC ## Fetch news from GNews (gnews.io)
 # MAGIC
-# MAGIC This ETL is now self-contained: instead of relying on the Flask app's
-# MAGIC `POST /news/sync` route to have populated `ticker_news_documents` ahead of
-# MAGIC time, the notebook queries the `watchlist` table in Lakebase directly to
-# MAGIC find out which tickers are being tracked, then pulls news for exactly
-# MAGIC those tickers from Massive itself.
+# MAGIC The old Massive `/v2/reference/news` endpoint no longer works (the client
+# MAGIC now points at BrightData, which has no such route), so this notebook pulls
+# MAGIC beauty-product news from the **GNews search API** instead.
 # MAGIC
-# MAGIC The free Massive API tier is rate-limited very aggressively, so requests
+# MAGIC Product names from `beautywatchlist` are too specific for news search, so
+# MAGIC the search terms come from the `gnews_query` widget instead (default:
+# MAGIC "beauty products"; pass several comma-separated queries to widen the net,
+# MAGIC e.g. "beauty products, hair care, skincare"). Each query's first word
+# MAGIC becomes the `ticker` label the Flask app renders as a badge on each
+# MAGIC result.
+# MAGIC
+# MAGIC GNews free tier: ~100 requests/day, max 10 articles per request - so calls
 # MAGIC are made **serially** (not distributed across Spark workers) with a sleep
 # MAGIC between calls that enforces `MAX_REQUESTS_PER_MINUTE` (default 5/min).
 
 # COMMAND ----------
 
-# DBTITLE 1,Fetch news and sync using Lakebase SDK
+# DBTITLE 1,Fetch news from GNews
 import base64 as _b64
+import hashlib
 import json as _json
 import time
-from datetime import datetime
 
-import psycopg2
 import requests
 
 
-def get_massive_api_key() -> str:
-    secret = w.secrets.get_secret(scope=MASSIVE_SECRET_SCOPE, key=MASSIVE_SECRET_KEY)
+def get_gnews_api_key() -> str:
+    """Fetch and decode the GNews API key from the Databricks secret scope
+    (same base64 encoding scheme as the Lakebase URL secret). Never printed."""
+    secret = w.secrets.get_secret(scope=GNEWS_SECRET_SCOPE, key=GNEWS_SECRET_KEY)
     return _b64.b64decode(secret.value).decode("utf-8")
 
 
-def get_watchlist_tickers() -> list[str]:
-    """Distinct, uppercased ticker symbols currently tracked across all users
-    in the watchlist table - these are the only tickers we fetch news for."""
-    conn = psycopg2.connect(
-        host=db_host,
-        port=db_port,
-        dbname=db_name,
-        user=db_user,
-        password=db_password,
-        sslmode='require'
-    )
-    try:
-        cursor = conn.cursor()
-        cursor.execute(f"SELECT DISTINCT symbol FROM {WATCHLIST_TABLE_NAME} WHERE symbol IS NOT NULL")
-        symbols = cursor.fetchall()
-        return [row[0].strip().upper() for row in symbols if row[0]]
-    finally:
-        cursor.close()
-        conn.close()
-
-
-def fetch_news_for_ticker(session: requests.Session, ticker: str, limit: int) -> list[dict]:
-    """Single GET /v2/reference/news call for one ticker (mirrors
-    MassiveClient.get_news in massive_client.py)."""
-    resp = session.get(
-        f"{MASSIVE_API_BASE_URL}/v2/reference/news",
-        params={"ticker": ticker, "limit": limit, "order": "desc", "sort": "published_utc"},
+def fetch_gnews_articles(api_key: str, query: str, max_articles: int) -> list[dict]:
+    """Single GET https://gnews.io/api/v4/search call for one query."""
+    resp = requests.get(
+        "https://gnews.io/api/v4/search",
+        params={"q": query, "lang": "en", "max": max_articles, "apikey": api_key},
         timeout=30,
     )
     resp.raise_for_status()
-    return resp.json().get("results", [])
+    return resp.json().get("articles", [])
 
 
-def sync_news_to_lakebase(ticker: str, articles: list[dict]) -> int:
-    """Convert Massive API response and insert via Lakebase SDK executeLakebasePostgresSql tool.
-    Uses ON CONFLICT DO NOTHING for automatic deduplication."""
-    if not articles:
-        return 0
-    
+def query_label(query: str) -> str:
+    """Short badge label stored in the ticker column - the app frontend
+    renders it as a badge on each search result (e.g. 'beauty')."""
+    words = query.split()
+    first_word = words[0].strip('"').lower() if words else ""
+    return first_word or query.lower()[:12]
+
+
+def rows_for_articles(query: str, articles: list[dict]) -> list[dict]:
+    """Map GNews article fields onto the news-documents row schema the
+    insert cell below consumes (same keys as the old Massive rows)."""
+    label = query_label(query)
+    query_terms = [
+        term.strip().strip('"').lower()
+        for term in query.replace(" OR ", ",").split(",")
+        if term.strip().strip('"')
+    ]
     rows = []
     for article in articles:
-        sentiment = None
-        sentiment_reasoning = None
-        for insight in article.get("insights", []) or []:
-            if insight.get("ticker") == ticker:
-                sentiment = insight.get("sentiment")
-                sentiment_reasoning = insight.get("sentiment_reasoning")
-                break
-
-        publisher = article.get("publisher") or {}
-        rows.append({
-            "id": str(article.get("id")),
-            "ticker": ticker,
-            "title": article.get("title", ""),
-            "description": article.get("description"),
-            "author": article.get("author"),
-            "article_url": article.get("article_url"),
-            "publisher_name": publisher.get("name"),
-            "keywords": _json.dumps(article.get("keywords", [])),
-            "sentiment": sentiment,
-            "sentiment_reasoning": sentiment_reasoning,
-            "published_utc": article.get("published_utc"),
-            "payload": _json.dumps(article),
-        })
-
-    # We'll collect these rows and write them via the assistant's executeLakebasePostgresSql tool
-    # Store in a global so the next cell can access them
+        url = article.get("url")
+        if not url:
+            continue
+        source = article.get("source") or {}
+        rows.append(
+            {
+                # GNews articles carry no stable id, so derive one from the
+                # article URL. The table's ON CONFLICT (id) DO NOTHING dedup
+                # relies on this being stable across runs.
+                "id": hashlib.sha1(url.encode("utf-8")).hexdigest(),
+                "ticker": label,
+                "title": article.get("title", ""),
+                "description": article.get("description"),
+                "author": None,
+                "article_url": url,
+                "publisher_name": source.get("name"),
+                "keywords": _json.dumps(query_terms),
+                "sentiment": None,
+                "sentiment_reasoning": None,
+                "published_utc": article.get("publishedAt"),
+                "payload": _json.dumps(article),
+            }
+        )
     return rows
 
 
-print("NOTE: Before running this cell, ensure you've run sql/01_setup_news_table.sql")
-print("      to create the ticker_news_documents table in your Lakebase database.\n")
+print("NOTE: Ensure the news table exists in your Lakebase database")
+print("      (sql/01_setup_news_table.sql) before running this cell.\n")
 
-tickers = get_watchlist_tickers()
-print(f"Found {len(tickers)} distinct watchlisted tickers: {tickers}")
+gnews_queries = [q.strip() for q in GNEWS_QUERY.split(",") if q.strip()]
+print(
+    f"Fetching GNews for {len(gnews_queries)} "
+    f"quer{'y' if len(gnews_queries) == 1 else 'ies'}: {gnews_queries}"
+)
 
 # Enforce MAX_REQUESTS_PER_MINUTE by spacing calls evenly across a minute -
 # e.g. 5/min -> one request every 12s. Sleeping BEFORE each call after the
 # first keeps this correct even if a single request itself takes a while.
+# (GNews free tier: ~100 requests/day, max 10 articles per request.)
 _seconds_between_requests = 60.0 / MAX_REQUESTS_PER_MINUTE
 
-_massive_session = requests.Session()
-_massive_session.headers.update(
-    {"Authorization": f"Bearer {get_massive_api_key()}", "Content-Type": "application/json"}
-)
+_api_key = get_gnews_api_key()  # never printed
 
-news_synced = 0
-all_news_rows = []  # Collect all rows to insert via Lakebase SDK
-for i, ticker in enumerate(tickers):
+all_news_rows = []  # rows consumed by the insert cell below
+_seen_ids = set()   # in-memory dedup across queries (same article can match several)
+
+for i, query in enumerate(gnews_queries):
     if i > 0:
         time.sleep(_seconds_between_requests)
     try:
-        articles = fetch_news_for_ticker(_massive_session, ticker, NEWS_FETCH_LIMIT)
-        batch_rows = sync_news_to_lakebase(ticker, articles)
-        if batch_rows:
-            all_news_rows.extend(batch_rows)
+        articles = fetch_gnews_articles(_api_key, query, GNEWS_MAX_PER_REQUEST)
+        print(f"\n'{query}': HTTP 200, {len(articles)} articles")
+        for article in articles[:3]:
+            print(f"  - {article.get('title')}")
+            print(f"    {(article.get('source') or {}).get('name')} | {article.get('publishedAt')}")
     except Exception as exc:
-        print(f"Skipping {ticker}: failed to fetch/sync news ({exc})")
+        print(f"Skipping query '{query}': GNews fetch failed ({exc})")
         continue
+    for row in rows_for_articles(query, articles):
+        if row["id"] not in _seen_ids:
+            _seen_ids.add(row["id"])
+            all_news_rows.append(row)
 
-print(f"\nCollected {len(all_news_rows)} news articles to insert via Lakebase SDK.")
-print(f"Run the next cell to insert them using executeLakebasePostgresSql tool.")
+print(f"\nCollected {len(all_news_rows)} unique news articles to insert.")
+print("Run the next cell to insert them into the Lakebase news table.")
 
 # COMMAND ----------
 
@@ -412,8 +415,9 @@ print(f"Run the next cell to insert them using executeLakebasePostgresSql tool."
 # MAGIC %md
 # MAGIC ## Load raw news documents
 # MAGIC
-# MAGIC Reads the whole `ticker_news_documents` table (just synced from Massive
-# MAGIC above) using psycopg2 into a pandas DataFrame for embedding computation.
+# MAGIC Reads the whole `beauty_ticker_news_documents` table (just synced from
+# MAGIC GNews above) using psycopg2 into a pandas DataFrame for embedding
+# MAGIC computation.
 
 # COMMAND ----------
 
@@ -553,14 +557,14 @@ if len(embeddings_rows) > 0:
         cursor = conn.cursor()
         
         # Prepare data tuples for batch insert
-        # Format embedding as PostgreSQL array literal: '{val1,val2,...}'
+        # Format embedding as a pgvector literal: '[v1,v2,...]'
         insert_data = [
             (
                 row['id'],
                 row['ticker'],
                 row['title'],
                 str(row['published_utc']) if row['published_utc'] else None,
-                '{' + ','.join(str(float(x)) for x in row['embedding']) + '}',
+                '[' + ','.join(repr(float(x)) for x in row['embedding']) + ']',
                 row['model_name'],
                 row['embedded_at']
             )
@@ -576,16 +580,13 @@ if len(embeddings_rows) > 0:
         """
         
         # execute_values is much faster than individual INSERTs
-        template = "(%s, %s, %s, %s, %s::double precision[], %s, %s)"
+        template = "(%s, %s, %s, %s, %s::vector, %s, %s)"
         execute_values(cursor, insert_sql, insert_data, template=template, page_size=100)
         
         conn.commit()
         inserted_count = cursor.rowcount
         print(f"✅ Successfully inserted {inserted_count} new embeddings")
         print(f"   (Duplicates were skipped via ON CONFLICT DO NOTHING)")
-        print("\nIMPORTANT: Run this SQL in your Lakebase database to cast arrays to vectors:")
-        print(f"  UPDATE {EMBEDDINGS_TABLE_NAME} SET embedding = embedding::vector WHERE embedding IS NOT NULL;")
-        
     finally:
         cursor.close()
         conn.close()
@@ -759,7 +760,7 @@ if len(chunk_embeddings_rows) > 0:
         cursor = conn.cursor()
         
         # Prepare data tuples for batch insert
-        # Format embedding as PostgreSQL array literal: '{val1,val2,...}'
+        # Format embedding as a pgvector literal: '[v1,v2,...]'
         insert_data = [
             (
                 row['id'],
@@ -767,7 +768,7 @@ if len(chunk_embeddings_rows) > 0:
                 row['ticker'],
                 int(row['chunk_index']),
                 row['chunk_text'],
-                '{' + ','.join(str(float(x)) for x in row['embedding']) + '}',
+                '[' + ','.join(repr(float(x)) for x in row['embedding']) + ']',
                 row['model_name'],
                 row['embedded_at']
             )
@@ -778,7 +779,7 @@ if len(chunk_embeddings_rows) > 0:
         insert_sql = f"""
             INSERT INTO {CHUNK_EMBEDDINGS_TABLE_NAME} (
                 id, article_id, ticker, chunk_index, chunk_text, embedding, model_name, embedded_at
-            ) VALUES (%s, %s, %s, %s, %s, %s::double precision[], %s, %s)
+            ) VALUES (%s, %s, %s, %s, %s, %s::vector, %s, %s)
             ON CONFLICT (id) DO NOTHING
         """
         
@@ -789,9 +790,6 @@ if len(chunk_embeddings_rows) > 0:
         inserted_count = cursor.rowcount
         print(f"✅ Successfully inserted {inserted_count} new chunk embeddings")
         print(f"   (Duplicates were skipped via ON CONFLICT DO NOTHING)")
-        print("\nIMPORTANT: Run this SQL in your Lakebase database to cast arrays to vectors:")
-        print(f"  UPDATE {CHUNK_EMBEDDINGS_TABLE_NAME} SET embedding = embedding::vector WHERE embedding IS NOT NULL;")
-        
     finally:
         cursor.close()
         conn.close()
