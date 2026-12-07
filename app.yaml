@@ -8,8 +8,8 @@ env:
   - name: LAKEBASE_SECRET_KEY
     value: "lakebase-url"
   - name: MASSIVE_API_BASE_URL
-    value: "https://api.massive.com"
+    value: "https://api.brightdata.com"
   - name: MASSIVE_SECRET_SCOPE
-    value: "massive"
+    value: "brightapi"
   - name: MASSIVE_SECRET_KEY
     value: "api-key"

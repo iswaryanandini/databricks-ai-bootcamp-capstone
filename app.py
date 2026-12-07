@@ -27,11 +27,11 @@ app = Flask(__name__)
 _w = WorkspaceClient()
 
 TABLE_NAME = os.environ.get("MASSIVE_TABLE_NAME", "massive_records")
-WATCHLIST_TABLE_NAME = os.environ.get("WATCHLIST_TABLE_NAME", "watchlist")
-NEWS_TABLE_NAME = os.environ.get("NEWS_TABLE_NAME", "ticker_news_documents")
+WATCHLIST_TABLE_NAME = os.environ.get("WATCHLIST_TABLE_NAME", "beautywatchlist")
+NEWS_TABLE_NAME = os.environ.get("NEWS_TABLE_NAME", "beauty_ticker_news_documents")
 # Pre-computed chunk vectors written by notebooks/ingest_ticker_news_embeddings
 CHUNK_EMBEDDINGS_TABLE_NAME = os.environ.get(
-    "CHUNK_EMBEDDINGS_TABLE_NAME", "ticker_news_chunk_embeddings"
+    "CHUNK_EMBEDDINGS_TABLE_NAME", "beauty_ticker_news_chunk_embeddings"
 )
 # Must match the model the ingestion notebook used so query vectors are
 # comparable with the stored ones (all-MiniLM-L6-v2 -> 384 dims).
@@ -51,6 +51,45 @@ DEFAULT_NEWS_TICKERS = [
 # malformed input before we even call the Massive API.
 _TICKER_RE = re.compile(r"^[A-Z]{1,10}(\.[A-Z]{1,2})?$")
 
+# Sally Beauty product page URLs, e.g.
+# https://www.sallybeauty.com/skin-care/sunscreen/.../SBS-123456.html
+# The BrightData scraper only accepts product page URLs from this site.
+_PRODUCT_URL_RE = re.compile(r"^https?://(www\.)?sallybeauty\.com/\S+$", re.IGNORECASE)
+
+# Sally Beauty scraper output field names vary per site - try the common ones
+# for each piece of data we want to store.
+_PRODUCT_FIELD_KEYS = {
+    "product": ("title", "name", "product_title", "product_name"),
+    "brand": ("brand", "brand_name", "manufacturer"),
+    "latest_price": ("initial_price", "price", "regular_price", "list_price"),
+    "discounted_price": ("discounted_price", "sale_price", "offer_price", "current_price"),
+    "availability": ("availability", "availability_status", "in_stock", "stock"),
+}
+
+
+def _extract_product_field(row: dict, field: str):
+    """
+    Pull a field out of a scraped Sally Beauty product row, trying the column
+    names BrightData scrapers commonly use for it. Returns None when absent.
+    """
+    if not isinstance(row, dict):
+        return None
+    for key in _PRODUCT_FIELD_KEYS[field]:
+        value = row.get(key)
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def _to_price(value):
+    """Coerce a scraped price ('$12.99', '12.99', 12.99) to float, or None."""
+    if value is None:
+        return None
+    try:
+        return float(str(value).replace("$", "").replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+
 
 def ensure_table():
     """Create the destination table in Lakebase if it doesn't exist yet."""
@@ -66,18 +105,36 @@ def ensure_table():
 
 
 def ensure_watchlist_table():
-    """Create the watchlist table in Lakebase if it doesn't exist yet."""
+    """
+    Create the watchlist table in Lakebase if it doesn't exist yet, and
+    migrate older tables: added columns are optional so both fresh and
+    existing tables end up with the same schema (the app owns this table,
+    so it can ALTER it).
+    """
     lakebase.run_write(
         f"""
         CREATE TABLE IF NOT EXISTS {WATCHLIST_TABLE_NAME} (
-            symbol TEXT NOT NULL,
-            email TEXT NOT NULL,
-            latest_price NUMERIC,
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-            PRIMARY KEY (symbol, email)
+            product VARCHAR(255) NOT NULL,
+            brand VARCHAR(255),
+            email VARCHAR(255) NOT NULL,
+            latest_price NUMERIC(10, 2),
+            discounted_price NUMERIC(10, 2),
+            availability VARCHAR(100),
+            product_url TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (product, email)
         )
         """
     )
+    # Columns added after the first version of this table shipped - safe to
+    # run on every request (no-ops when the column already exists).
+    for migration in (
+        f"ALTER TABLE {WATCHLIST_TABLE_NAME} ADD COLUMN IF NOT EXISTS brand VARCHAR(255)",
+        f"ALTER TABLE {WATCHLIST_TABLE_NAME} ADD COLUMN IF NOT EXISTS discounted_price NUMERIC(10, 2)",
+        f"ALTER TABLE {WATCHLIST_TABLE_NAME} ADD COLUMN IF NOT EXISTS availability VARCHAR(100)",
+        f"ALTER TABLE {WATCHLIST_TABLE_NAME} ADD COLUMN IF NOT EXISTS product_url TEXT",
+    ):
+        lakebase.run_write(migration)
 
 
 def ensure_news_table():
@@ -295,8 +352,8 @@ def get_watchlist():
     ensure_watchlist_table()
     email = _current_user_email()
     rows = lakebase.run_query(
-        f"SELECT symbol, email, latest_price, updated_at FROM {WATCHLIST_TABLE_NAME} "
-        f"WHERE email = %s ORDER BY symbol ASC",
+        f"SELECT product, brand, email, latest_price, discounted_price, availability, product_url, updated_at "
+        f"FROM {WATCHLIST_TABLE_NAME} WHERE email = %s ORDER BY product ASC",
         (email,),
     )
     return jsonify(rows)
@@ -305,70 +362,90 @@ def get_watchlist():
 @app.route("/watchlist", methods=["POST"])
 def add_to_watchlist():
     """
-    Fetch the latest price for a single stock symbol from Massive using
-    exactly ONE API call (see MassiveClient.get_latest_price), then add/
-    update that symbol on the watchlist in Lakebase.
+    Scrape a single Sally Beauty product page with exactly ONE BrightData
+    scraper API call (see MassiveClient.get_product_data), then add/update
+    that product on the watchlist in Lakebase.
     """
     ensure_watchlist_table()
 
     if request.is_json:
-        symbol = request.json.get("symbol", "")
+        product_url = request.json.get("url", "")
     else:
-        symbol = request.form.get("symbol", "")
+        product_url = request.form.get("url", "")
 
-    symbol = symbol.strip().upper() if isinstance(symbol, str) else ""
+    product_url = product_url.strip() if isinstance(product_url, str) else ""
 
-    if not symbol or not _TICKER_RE.match(symbol):
-        return jsonify({"error": f"Invalid ticker symbol: {symbol!r}"}), 400
+    if not product_url or not _PRODUCT_URL_RE.match(product_url):
+        return jsonify({"error": "Invalid URL - enter a Sally Beauty product page URL (sallybeauty.com)"}), 400
 
     client = MassiveClient()
     try:
-        data = client.get_latest_price(symbol)  # <-- single API call, latest price only
+        rows = client.get_product_data(product_url)
+    except TimeoutError:
+        return jsonify({"error": "The scrape took too long - please try again"}), 504
     except requests.HTTPError:
-        # Massive returns a 404/4xx for tickers it doesn't recognize.
-        return jsonify({"error": f"Unknown ticker symbol: {symbol}"}), 400
+        # The scraper API returned a 4xx - e.g. rejected URL or auth problem.
+        return jsonify({"error": "The BrightData API rejected this product URL"}), 400
 
-    price = _extract_latest_price(data)
-    if price is None:
-        # No usable price in the response (e.g. delisted/invalid ticker
-        # that still 200s with an empty result set) - don't add it.
-        return jsonify({"error": f"No price data available for ticker: {symbol}"}), 400
+    row = rows[0] if rows else None
+    if not isinstance(row, dict) or row.get("status") in ("error", "failed"):
+        return jsonify({"error": "No product data returned for this URL - is it a Sally Beauty product page?"}), 400
+
+    product = _extract_product_field(row, "product")
+    if not product:
+        return jsonify({"error": "No product data returned for this URL"}), 400
+
+    brand = _extract_product_field(row, "brand")
+    availability = _extract_product_field(row, "availability")
+    latest_price = _to_price(_extract_product_field(row, "latest_price"))
+    discounted_price = _to_price(_extract_product_field(row, "discounted_price"))
 
     email = _current_user_email()
 
     lakebase.run_write(
         f"""
-        INSERT INTO {WATCHLIST_TABLE_NAME} (symbol, email, latest_price, updated_at)
-        VALUES (%s, %s, %s, now())
-        ON CONFLICT (symbol, email) DO UPDATE
-            SET latest_price = EXCLUDED.latest_price,
+        INSERT INTO {WATCHLIST_TABLE_NAME}
+            (product, brand, email, latest_price, discounted_price, availability, product_url, updated_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, now())
+        ON CONFLICT (product, email) DO UPDATE
+            SET brand = EXCLUDED.brand,
+                latest_price = EXCLUDED.latest_price,
+                discounted_price = EXCLUDED.discounted_price,
+                availability = EXCLUDED.availability,
+                product_url = EXCLUDED.product_url,
                 updated_at = EXCLUDED.updated_at
         """,
-        (symbol, email, price),
+        (product, brand, email, latest_price, discounted_price, availability, product_url),
     )
 
-    return jsonify({"symbol": symbol, "email": email, "latest_price": price})
+    return jsonify({
+        "product": product,
+        "brand": brand,
+        "email": email,
+        "latest_price": latest_price,
+        "discounted_price": discounted_price,
+    })
 
 
-@app.route("/watchlist/<symbol>", methods=["DELETE"])
-def delete_from_watchlist(symbol: str):
-    """Remove a single symbol from the current user's watchlist."""
+@app.route("/watchlist/<path:product>", methods=["DELETE"])
+def delete_from_watchlist(product: str):
+    """Remove a single product from the current user's watchlist."""
     ensure_watchlist_table()
 
-    symbol = symbol.strip().upper() if isinstance(symbol, str) else ""
-    if not symbol or not _TICKER_RE.match(symbol):
-        return jsonify({"error": f"Invalid ticker symbol: {symbol!r}"}), 400
+    product = product.strip() if isinstance(product, str) else ""
+    if not product or len(product) > 255:
+        return jsonify({"error": "Invalid product name"}), 400
 
     email = _current_user_email()
     deleted = lakebase.run_write(
-        f"DELETE FROM {WATCHLIST_TABLE_NAME} WHERE symbol = %s AND email = %s",
-        (symbol, email),
+        f"DELETE FROM {WATCHLIST_TABLE_NAME} WHERE product = %s AND email = %s",
+        (product, email),
     )
 
     if not deleted:
-        return jsonify({"error": f"{symbol} is not on your watchlist"}), 404
+        return jsonify({"error": f"{product} is not on your watchlist"}), 404
 
-    return jsonify({"symbol": symbol, "email": email, "deleted": True})
+    return jsonify({"product": product, "email": email, "deleted": True})
 
 
 def _extract_latest_price(data: dict) -> float | None:

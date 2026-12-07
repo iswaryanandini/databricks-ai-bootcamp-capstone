@@ -18,13 +18,40 @@ w = WorkspaceClient()
 #     key="api-key",
 #     string_value=getpass.getpass("Paste your Massive API key: ")
 # )
+# w.secrets.create_scope(scope="gnews")
+# w.secrets.put_secret(
+#     scope="gnews",
+#     key="api-key",
+#     string_value=getpass.getpass("Paste your gnews API key: ")
+# )
+
+# w.secrets.create_scope(scope="brightapi")
+# w.secrets.put_secret(
+#     scope="brightapi",
+#     key="api-key",
+#     string_value=getpass.getpass("Paste your brightapi API key: ")
+# )
+#for gmail notification when price drops
+# w.secrets.create_scope(scope="gmail")
+# w.secrets.put_secret(
+#     scope="gmail",
+#     key="api-key",
+#     string_value=getpass.getpass("Paste your gmail API key: ")
+# )
+
+w.secrets.create_scope(scope="gmailuser")
+w.secrets.put_secret(
+    scope="gmailuser",
+    key="api-key",
+    string_value=getpass.getpass("Paste your gmail user key: ")
+)
 
 # w.secrets.create_scope(scope="database")
-w.secrets.put_secret(
-    scope="database",
-    key="lakebase-url",
-    string_value=getpass.getpass("Paste your Lakebase URL: ")
-)
+# w.secrets.put_secret(
+#     scope="database",
+#     key="lakebase-url",
+#     string_value=getpass.getpass("Paste your Lakebase URL: ")
+# )
 
 
 w.secrets.put_acl(
