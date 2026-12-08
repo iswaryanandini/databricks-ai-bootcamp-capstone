@@ -346,6 +346,102 @@ def vector_lookup():
     return jsonify({"prompt": prompt, "top_k": top_k, "results": rows})
 
 
+# ---------------------------------------------------------------------------
+# Similar-products recommendations via Databricks AI Search.
+# The product-catalog index is declared as an app resource (granted to this
+# app's service principal with SELECT), and queries run with the app
+# principal's own credentials via the databricks-ai-search SDK.
+AI_SEARCH_INDEX_NAME = os.environ.get("VECTOR_SEARCH_INDEX", "ticketing.pricing.textindex")
+
+# Matches scoring below this similarity are hidden as "not similar enough" -
+# with a small catalog the best remaining match can be an unrelated product
+# (e.g. hair color vs nose strips scored ~0.41), which is more confusing
+# than helpful. Tune via the MIN_SIMILARITY_SCORE env var if needed.
+MIN_SIMILARITY_SCORE = float(os.environ.get("MIN_SIMILARITY_SCORE", "0.5"))
+
+_catalog_index = None
+
+
+def _get_catalog_index():
+    """
+    Lazily create the AI Search client and resolve the product-catalog index.
+
+    Cached in a module global so the client and index object are created once
+    per app process; the import stays inside the function to keep app
+    startup fast for every other route.
+    """
+    global _catalog_index
+    if _catalog_index is None:
+        from databricks.ai_search.client import AISearchClient
+
+        host = os.environ["DATABRICKS_HOST"]
+        if not host.startswith(("https://", "http://")):
+            host = f"https://{host}"
+        client = AISearchClient(
+            workspace_url=host,
+            service_principal_client_id=os.environ["DATABRICKS_CLIENT_ID"],
+            service_principal_client_secret=os.environ["DATABRICKS_CLIENT_SECRET"],
+        )
+        _catalog_index = client.get_index(index_name=AI_SEARCH_INDEX_NAME)
+    return _catalog_index
+
+
+def get_similar_products(product_name: str, top_k: int = 3):
+    """
+    Find catalog products semantically similar to product_name.
+
+    The index has Databricks-managed embeddings on description_text, so we
+    can query with plain text. We over-fetch slightly, drop the product
+    itself, keep only the first row per product name (so scraper variant
+    URLs don't produce duplicate recommendations), and require each match
+    to score at least MIN_SIMILARITY_SCORE.
+    """
+    results = _get_catalog_index().similarity_search(
+        query_text=product_name,
+        columns=["product_name", "latest_price", "product_url"],
+        num_results=top_k + 5,
+    )
+    rows = results.get("result", {}).get("data_array", [])
+    recommendations = []
+    for row in rows:
+        name = str(row[0]) if row[0] is not None else ""
+        lowered = name.lower()
+        if lowered == product_name.lower():
+            continue  # the product itself
+        # The SDK appends the similarity score after the requested columns.
+        score = float(row[3]) if len(row) > 3 and row[3] is not None else 0.0
+        if score < MIN_SIMILARITY_SCORE:
+            continue  # too dissimilar to count as a recommendation
+        if any(r["product_name"].lower() == lowered for r in recommendations):
+            continue  # duplicate name from a variant URL - keep the first only
+        recommendations.append(
+            {
+                "product_name": name,
+                "latest_price": row[1],
+                "product_url": row[2],
+                "similarity": round(score, 3),
+            }
+        )
+        if len(recommendations) >= top_k:
+            break
+    return recommendations
+
+
+@app.route("/similar-products")
+def similar_products():
+    """Recommend catalog products similar to a watchlist product."""
+    product = request.args.get("product", "").strip()
+    if not product:
+        return jsonify({"error": "product query parameter is required"}), 400
+    try:
+        return jsonify(
+            {"product": product, "recommendations": get_similar_products(product)}
+        )
+    except Exception as err:
+        logger.exception("Similar-products lookup failed")
+        return jsonify({"error": str(err)}), 500
+
+
 @app.route("/watchlist", methods=["GET"])
 def get_watchlist():
     """Return the current user's watchlist symbols, with their last known price."""

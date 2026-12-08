@@ -22,7 +22,7 @@
 
     body {
       font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
-      max-width: 860px;
+      max-width: 1160px;
       margin: 48px auto;
       padding: 0 20px;
       color: var(--text);
@@ -139,6 +139,8 @@
 
     .table-wrap {
       overflow-x: auto;
+      overflow-y: auto;
+      max-height: 480px;
       -webkit-overflow-scrolling: touch;
     }
     .table-wrap table { min-width: 720px; }
@@ -174,14 +176,93 @@
     .news-btn:hover { background: var(--accent); color: #fff; }
     .news-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
+    .similar-btn {
+      margin-top: 0;
+      margin-right: 6px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      background: transparent;
+      color: var(--accent);
+      border: 1px solid var(--accent);
+    }
+    .similar-btn:hover { background: var(--accent); color: #fff; }
+    .similar-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .modal-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: rgba(31, 36, 48, 0.55);
+      overflow-y: auto;
+      padding: 24px;
+    }
+    .modal-overlay.open { display: block; }
+    .modal-dialog {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: 0 10px 40px rgba(16, 24, 40, 0.2);
+      max-width: 680px;
+      margin: 40px auto;
+      padding: 20px 24px 24px;
+    }
+    .modal-header {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+    }
+    .modal-title {
+      font-size: 16px;
+      font-weight: 700;
+      margin: 0 0 4px 0;
+      flex: 1;
+    }
+    .modal-sub {
+      color: var(--muted);
+      font-size: 12px;
+      margin: 0 0 14px 0;
+    }
+    .modal-close {
+      margin-top: 0;
+      padding: 4px 10px;
+      font-size: 13px;
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .modal-close:hover { background: var(--border); color: var(--text); }
+    .modal-close:active { transform: none; }
+
     .section-title {
       font-size: 17px;
       font-weight: 700;
       margin: 0 0 6px 0;
     }
 
-    #lookup-result { margin-top: 16px; }
+    #lookup-result { margin-top: 16px; max-height: 420px; overflow-y: auto; }
     #lookup-result:empty { display: none; }
+
+    /* One-page layout: the add-to-watchlist form and the watchlist table
+       sit in the left column, semantic news search in the right column. */
+    .layout {
+      display: grid;
+      grid-template-columns: 1.35fr 1fr;
+      gap: 24px;
+      align-items: start;
+    }
+    @media (max-width: 1000px) {
+      body { max-width: 860px; }
+      .layout { grid-template-columns: 1fr; }
+    }
+
+    .table-wrap thead th {
+      position: sticky;
+      top: 0;
+      background: var(--card-bg);
+      z-index: 1;
+    }
 
     .chunk-item {
       border: 1px solid var(--border);
@@ -237,6 +318,8 @@
   <h1>Beauty Product Wishlist</h1>
   <p class="hint">Paste a Sally Beauty product page URL. This sends exactly ONE call to the BrightData scraper API to fetch the product's latest price, then adds it to your watchlist.</p>
 
+  <div class="layout">
+   <div class="layout-col">
   <div class="card">
     <form id="stock-form">
       <label for="symbol">Product URL (sallybeauty.com)</label>
@@ -245,18 +328,6 @@
     </form>
 
     <div id="result"></div>
-  </div>
-
-  <div class="card">
-    <h2 class="section-title">Semantic news search</h2>
-    <p class="hint">Ask a question or describe a topic - we embed your prompt, find the most relevant article chunks via vector similarity, and show them below. You can also click the News button on any watchlisted product to search using its name. The first search may take a moment while the embedding model loads.</p>
-    <form id="vector-lookup-form">
-      <label for="prompt">Search prompt</label>
-      <input type="text" id="prompt" name="prompt" placeholder="e.g. What is the latest AI spending news?" required>
-      <button type="submit">Find relevant chunks</button>
-    </form>
-
-    <div id="lookup-result"></div>
   </div>
 
   <div class="card">
@@ -275,6 +346,46 @@
       </thead>
       <tbody id="watchlist-body"></tbody>
     </table>
+    </div>
+  </div>
+   </div>
+
+   <div class="layout-col">
+      <div class="card">
+        <h2 class="section-title">Semantic news search</h2>
+        <p class="hint">Ask a question or describe a topic - we embed your prompt, find the most relevant article chunks via vector similarity, and show them below. You can also click the News button on any watchlisted product - its results open in a dialog. The first search may take a moment while the embedding model loads.</p>
+        <form id="vector-lookup-form">
+          <label for="prompt">Search prompt</label>
+          <input type="text" id="prompt" name="prompt" placeholder="e.g. What is the latest AI spending news?" required>
+          <button type="submit">Find relevant chunks</button>
+        </form>
+
+        <div id="lookup-result"></div>
+      </div>
+   </div>
+  </div>
+
+  <!-- News modal: opened by the News button on each watchlisted product row -->
+  <div class="modal-overlay" id="news-modal">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="news-modal-title">
+      <div class="modal-header">
+        <h3 class="modal-title" id="news-modal-title">News</h3>
+        <button type="button" class="modal-close" id="news-modal-close" aria-label="Close">&#10005;</button>
+      </div>
+      <p class="modal-sub">Most relevant recent news, ranked by semantic similarity to the product name. Click outside or press Esc to close.</p>
+      <div id="news-modal-results"></div>
+    </div>
+  </div>
+
+  <!-- Similar-products modal: opened by the Similar button on each watchlist row -->
+  <div class="modal-overlay" id="similar-modal">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="similar-modal-title">
+      <div class="modal-header">
+        <h3 class="modal-title" id="similar-modal-title">Similar products</h3>
+        <button type="button" class="modal-close" id="similar-modal-close" aria-label="Close">&#10005;</button>
+      </div>
+      <p class="modal-sub">Catalog products ranked by semantic similarity to the product. Click outside or press Esc to close.</p>
+      <div id="similar-modal-results"></div>
     </div>
   </div>
 
@@ -319,7 +430,7 @@
             <td>${price}</td>
             <td>${row.availability || "-"}</td>
             <td>${updated}</td>
-            <td><button type="button" class="news-btn" data-product="${row.product}">News</button><button type="button" class="delete-btn" data-product="${row.product}">Remove</button></td>
+            <td><button type="button" class="similar-btn" data-product="${row.product}">Similar</button><button type="button" class="news-btn" data-product="${row.product}">News</button><button type="button" class="delete-btn" data-product="${row.product}">Remove</button></td>
           `;
           watchlistBody.appendChild(tr);
         });
@@ -378,8 +489,8 @@
       }
     });
 
-    async function runLookup(prompt) {
-      lookupResultEl.innerHTML = "<p class='hint'>Embedding your prompt and searching chunks... (the first search may take a while to load the model)</p>";
+    async function runLookup(prompt, targetEl) {
+      targetEl.innerHTML = "<p class='hint'>Embedding your prompt and searching chunks... (the first search may take a while to load the model)</p>";
 
       try {
         const resp = await fetch("/vector-lookup", {
@@ -389,14 +500,14 @@
         });
         const data = await resp.json();
         if (!resp.ok) {
-          lookupResultEl.textContent = "Error: " + (data.error || resp.statusText);
+          targetEl.textContent = "Error: " + (data.error || resp.statusText);
           return;
         }
         if (!data.results || !data.results.length) {
-          lookupResultEl.textContent = "No matching chunks found. Try running the news sync + embeddings notebook first.";
+          targetEl.textContent = "No matching chunks found. Try running the news sync + embeddings notebook first.";
           return;
         }
-        lookupResultEl.innerHTML = "";
+        targetEl.innerHTML = "";
         data.results.forEach((r, i) => {
           const similarityPct = r.similarity !== null && r.similarity !== undefined
             ? (Number(r.similarity) * 100).toFixed(1) + "%"
@@ -416,29 +527,111 @@
             <div class="chunk-title">${titleHtml} <span class="chunk-meta">· ${r.publisher_name || "unknown publisher"} · ${published}</span></div>
             <div class="chunk-text">${r.chunk_text}</div>
           `;
-          lookupResultEl.appendChild(item);
+          targetEl.appendChild(item);
         });
       } catch (err) {
-        lookupResultEl.textContent = "Request failed: " + err;
+        targetEl.textContent = "Request failed: " + err;
       }
     }
 
     lookupForm.addEventListener("submit", async (e) => {
       e.preventDefault();
-      runLookup(document.getElementById("prompt").value);
+      runLookup(document.getElementById("prompt").value, lookupResultEl);
     });
 
-    // Per-product news button: each watchlist row has a News button that
-    // runs the semantic lookup with the product name as the prompt and
-    // shows the results in the news search card above.
+    // Per-product news modal: each watchlist row has a News button that
+    // opens a dialog, runs the semantic lookup with the product name as
+    // the prompt, and renders the results inside the dialog.
+    const newsModal = document.getElementById("news-modal");
+    const newsModalTitle = document.getElementById("news-modal-title");
+    const newsModalResults = document.getElementById("news-modal-results");
+
+    function closeNewsModal() {
+      newsModal.classList.remove("open");
+    }
+
+    document.getElementById("news-modal-close").addEventListener("click", closeNewsModal);
+    newsModal.addEventListener("click", (e) => {
+      if (e.target === newsModal) closeNewsModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && newsModal.classList.contains("open")) closeNewsModal();
+    });
+
     watchlistBody.addEventListener("click", async (e) => {
       const btn = e.target.closest(".news-btn");
       if (!btn) return;
 
+      const product = btn.dataset.product;
       btn.disabled = true;
-      lookupResultEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      await runLookup(btn.dataset.product);
+      newsModalTitle.textContent = "News for " + product;
+      newsModalResults.innerHTML = "<p class='hint'>Embedding the product name and searching news chunks...</p>";
+      newsModal.classList.add("open");
+      await runLookup(product, newsModalResults);
       btn.disabled = false;
+    });
+
+    // Per-product similar-products modal: each watchlist row has a Similar
+    // button that opens a dialog, queries /similar-products (AI Search over
+    // the product catalog), and renders the recommendations inside it.
+    const similarModal = document.getElementById("similar-modal");
+    const similarModalTitle = document.getElementById("similar-modal-title");
+    const similarModalResults = document.getElementById("similar-modal-results");
+
+    function closeSimilarModal() {
+      similarModal.classList.remove("open");
+    }
+
+    document.getElementById("similar-modal-close").addEventListener("click", closeSimilarModal);
+    similarModal.addEventListener("click", (e) => {
+      if (e.target === similarModal) closeSimilarModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && similarModal.classList.contains("open")) closeSimilarModal();
+    });
+
+    watchlistBody.addEventListener("click", async (e) => {
+      const btn = e.target.closest(".similar-btn");
+      if (!btn) return;
+
+      const product = btn.dataset.product;
+      btn.disabled = true;
+      similarModalTitle.textContent = "Similar to " + product;
+      similarModalResults.innerHTML = "<p class='hint'>Searching the product catalog...</p>";
+      similarModal.classList.add("open");
+
+      try {
+        const resp = await fetch(`/similar-products?product=${encodeURIComponent(product)}`);
+        const data = await resp.json();
+        if (!resp.ok) {
+          similarModalResults.textContent = "Error: " + (data.error || resp.statusText);
+          return;
+        }
+        if (!data.recommendations || !data.recommendations.length) {
+          similarModalResults.textContent = "No similar products found.";
+          return;
+        }
+        similarModalResults.innerHTML = "";
+        data.recommendations.forEach((r) => {
+          const price = r.latest_price !== null && r.latest_price !== undefined
+            ? "$" + Number(r.latest_price).toFixed(2)
+            : "-";
+          const similarityPct = r.similarity !== null && r.similarity !== undefined
+            ? (Number(r.similarity) * 100).toFixed(1) + "%"
+            : "";
+          const nameHtml = r.product_url
+            ? `<a href="${r.product_url}" target="_blank" rel="noopener">${r.product_name}</a>`
+            : (r.product_name || "(unnamed)");
+          const item = document.createElement("div");
+          item.className = "chunk-item";
+          item.innerHTML = `<div class="chunk-title">${nameHtml}</div><div class="chunk-meta">${price}${similarityPct ? " · " + similarityPct + " match" : ""}</div>`;
+          similarModalResults.appendChild(item);
+        });
+      } catch (err) {
+        similarModalResults.textContent = "Request failed: " + err;
+      } finally {
+        btn.disabled = false;
+      }
     });
 
     loadWatchlist();
